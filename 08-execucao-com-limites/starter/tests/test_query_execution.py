@@ -1,0 +1,370 @@
+import sqlite3
+from datetime import date
+from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from sqlalchemy.exc import OperationalError
+
+from observatorio_maria.catalog.introspection import create_readonly_engine
+from observatorio_maria.models import (
+    CatalogColumn,
+    CatalogDataSource,
+    CatalogEntity,
+)
+from observatorio_maria.query.errors import (
+    QueryCostExceededError,
+    QueryValidationError,
+)
+from observatorio_maria.query.execution import (
+    QueryTimeoutError,
+    ResultStore,
+    check_query_cost,
+    execute_readonly_query,
+    sanitize_purpose,
+    serialize_value,
+)
+from observatorio_maria.query.validator import (
+    build_query_schema,
+    validate_query,
+)
+
+
+@pytest.fixture
+def sqlite_source(tmp_path):
+    db_file = tmp_path / 'source.db'
+    with sqlite3.connect(db_file) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE projetos (
+                id INTEGER PRIMARY KEY,
+                nome TEXT,
+                resumo TEXT,
+                ano INTEGER,
+                orcamento REAL
+            );
+            INSERT INTO projetos VALUES
+                (1, 'Projeto Dengue', 'Dengue e arboviroses.', 2024, 150.5),
+                (2, 'Saúde', 'Arboviroses e Saúde.', 2025, 200.0),
+                (3, 'Robótica', 'Automação no cacau.', 2024, 80.0);
+
+            CREATE TABLE registros_muitos (
+                id INTEGER PRIMARY KEY,
+                valor TEXT
+            );
+        """
+        )
+        for i in range(1, 15):
+            conn.execute(
+                'INSERT INTO registros_muitos VALUES (?, ?)',
+                (i, f'item_{i}'),
+            )
+    return str(db_file)
+
+
+@pytest.fixture
+def source_engine(sqlite_source):
+    return create_readonly_engine(f'sqlite+aiosqlite:///{sqlite_source}')
+
+
+@pytest.mark.asyncio
+async def test_serialize_values():
+    """Decimal, date e afins viram JSON antes de chegar ao modelo."""
+    assert serialize_value(Decimal('10.5')) == 10.5  # noqa: PLR2004
+    assert serialize_value(Decimal('10.0')) == 10  # noqa: PLR2004
+    assert serialize_value(date(2024, 5, 1)) == '2024-05-01'
+    assert serialize_value(b'teste') == 'teste'
+
+
+@pytest.mark.asyncio
+async def test_execute_readonly_query_with_truncation(source_engine):
+    """Pede max_rows + 1 linhas para saber se houve corte sem contar tudo.
+
+    O `truncated` é o que depois vira o aviso de dados cortados nos
+    gráficos (add-aviso-de-dados-cortados): um gráfico com só parte
+    dos dados parece completo.
+    """
+    sql = 'SELECT id, valor FROM registros_muitos ORDER BY id'
+    cols, rows, truncated, col_types = await execute_readonly_query(
+        source_engine, sql, max_rows=10, timeout_seconds=5.0
+    )
+    assert cols == ['id', 'valor']
+    assert len(rows) == 10  # noqa: PLR2004
+    assert truncated is True
+    assert col_types['id'] == 'number'
+    assert col_types['valor'] == 'string'
+
+
+@pytest.mark.asyncio
+async def test_execute_readonly_query_within_limit(source_engine):
+    sql = 'SELECT id, nome, orcamento FROM projetos ORDER BY id'
+    cols, rows, truncated, _ = await execute_readonly_query(
+        source_engine, sql, max_rows=10, timeout_seconds=5.0
+    )
+    assert cols == ['id', 'nome', 'orcamento']
+    assert len(rows) == 3  # noqa: PLR2004
+    assert truncated is False
+    assert rows[0][1] == 'Projeto Dengue'
+
+
+@pytest.mark.asyncio
+async def test_execute_readonly_query_blocks_writes(source_engine):
+    """Mesmo SQL que passasse no validador não escreve: a conexão recusa."""
+    sql = "INSERT INTO projetos (id, nome) VALUES (99, 'Hack')"
+    with pytest.raises(QueryValidationError):
+        await execute_readonly_query(source_engine, sql)
+
+
+@pytest.mark.asyncio
+async def test_match_text_against_sqlite_accents(source_engine):
+    """MATCH_TEXT acha 'saúde' buscando 'saude' também no SQLite dos testes."""
+    ds = CatalogDataSource(
+        id='teste_ds',
+        name='Teste',
+        connection_env='TESTE_URL',
+        schemas=['main'],
+    )
+    ent = CatalogEntity(
+        datasource_id=ds.id,
+        schema_name='main',
+        name='projetos',
+        visible=True,
+        queryable=True,
+        present=True,
+    )
+    ent.columns = [
+        CatalogColumn(
+            entity_id=ent.id,
+            name='id',
+            visible=True,
+            present=True,
+            data_type='INTEGER',
+        ),
+        CatalogColumn(
+            entity_id=ent.id,
+            name='nome',
+            visible=True,
+            present=True,
+            searchable=True,
+            data_type='TEXT',
+        ),
+        CatalogColumn(
+            entity_id=ent.id,
+            name='resumo',
+            visible=True,
+            present=True,
+            searchable=True,
+            data_type='TEXT',
+        ),
+    ]
+    query_schema = build_query_schema(ds, [ent], dialect='sqlite')
+
+    # Busca 'dengue'
+    sql1 = validate_query(
+        "SELECT id, nome FROM projetos WHERE MATCH_TEXT(resumo, 'Dengue')",
+        query_schema,
+    )
+    _, rows1, _, _ = await execute_readonly_query(source_engine, sql1)
+    assert len(rows1) == 1
+    assert rows1[0][0] == 1
+
+    # Busca 'arboviroses' - deve achar ambos
+    sql2 = validate_query(
+        'SELECT id, nome FROM projetos '
+        "WHERE MATCH_TEXT(resumo, 'arboviroses')",
+        query_schema,
+    )
+    _, rows2, _, _ = await execute_readonly_query(source_engine, sql2)
+    assert len(rows2) == 2  # noqa: PLR2004
+
+    # Busca 'Saúde'
+    sql3 = validate_query(
+        "SELECT id, nome FROM projetos WHERE MATCH_TEXT(resumo, 'saude')",
+        query_schema,
+    )
+    _, rows3, _, _ = await execute_readonly_query(source_engine, sql3)
+    assert len(rows3) == 1
+    assert rows3[0][0] == 2  # noqa: PLR2004
+
+
+@pytest.mark.asyncio
+async def test_result_store():
+    """Cada resultado ganha um id (r1, r2...) para os gráficos citarem."""
+    store = ResultStore()
+    r1 = store.add(
+        'fomento',
+        'SELECT 1',
+        ['a'],
+        [[1]],
+        truncated=False,
+        column_types={'a': 'number'},
+    )
+    assert r1.result_id == 'r1'
+    r2 = store.add(
+        'fomento',
+        'SELECT 2',
+        ['b'],
+        [[2]],
+        truncated=True,
+        column_types={'b': 'number'},
+    )
+    assert r2.result_id == 'r2'
+    assert store.get('r1') == r1
+    assert len(store.all()) == 2  # noqa: PLR2004
+
+
+@pytest.mark.asyncio
+async def test_sanitize_purpose():
+    """O texto de atividade mostrado ao usuário nunca exibe SQL."""
+    assert (
+        sanitize_purpose('Buscando projetos sobre dengue', 'Fomento')
+        == 'Buscando projetos sobre dengue'
+    )
+    assert sanitize_purpose('', 'Fomento') == 'Consultando Fomento'
+    assert (
+        sanitize_purpose('SELECT * FROM fomento', 'Fomento')
+        == 'Consultando Fomento'
+    )
+    long_purpose = 'A' * 150
+    sanitized = sanitize_purpose(long_purpose, 'Fomento')
+    assert len(sanitized) == 120  # noqa: PLR2004
+    assert sanitized.endswith('...')
+
+
+@pytest.mark.asyncio
+async def test_execute_query_timeout(source_engine):
+    """Timeout no cliente: a resposta não fica presa a uma consulta lenta."""
+    with pytest.raises(
+        QueryTimeoutError, match='Tempo limite de execução esgotado'
+    ):
+        await execute_readonly_query(
+            source_engine,
+            'SELECT 1',
+            timeout_seconds=0.00001,
+        )
+
+
+@pytest.mark.asyncio
+async def test_postgresql_statement_timeout_error_mapping():
+    """statement_timeout no servidor (add-resource-limits).
+
+    O timeout do cliente sozinho deixava a consulta rodando no Postgres,
+    gastando CPU do banco do fomento depois que a Maria já tinha desistido.
+    """
+    mock_engine = MagicMock()
+    mock_engine.url.get_backend_name.return_value = 'postgresql'
+
+    mock_conn = AsyncMock()
+    orig_exc = Exception('canceling statement due to statement timeout')
+    orig_exc.sqlstate = '57014'
+    op_err = OperationalError(
+        'statement timeout',
+        params={},
+        orig=orig_exc,
+    )
+    mock_conn.execute.side_effect = op_err
+
+    mock_tx = MagicMock()
+    mock_tx.__aenter__ = AsyncMock()
+    mock_tx.__aexit__ = AsyncMock(return_value=None)
+    mock_conn.begin = MagicMock(return_value=mock_tx)
+
+    mock_engine.connect.return_value.__aenter__ = AsyncMock(
+        return_value=mock_conn
+    )
+    mock_engine.connect.return_value.__aexit__ = AsyncMock(return_value=None)
+
+    with pytest.raises(
+        QueryTimeoutError, match='Tempo limite de execução esgotado'
+    ):
+        await execute_readonly_query(
+            mock_engine,
+            'SELECT 1',
+            timeout_seconds=5.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_check_query_cost_postgres_within_limit():
+    mock_conn = AsyncMock()
+    mock_res = MagicMock()
+    mock_res.scalar.return_value = [{'Plan': {'Total Cost': 1200.0}}]
+    mock_conn.execute.return_value = mock_res
+
+    cost = await check_query_cost(
+        mock_conn, 'postgresql', 'SELECT 1', max_cost=50000.0
+    )
+    assert cost == 1200.0  # noqa: PLR2004
+
+
+@pytest.mark.asyncio
+async def test_check_query_cost_postgres_exceeded():
+    """Dry-run com EXPLAIN: a consulta cara é recusada antes de rodar.
+
+    O statement_timeout é reativo: o banco ainda gasta até 15 s. O plano
+    sai em milissegundos e a recusa explica ao modelo como filtrar melhor.
+    """
+    mock_conn = AsyncMock()
+    mock_res = MagicMock()
+    mock_res.scalar.return_value = (
+        '[{"Plan": {"Total Cost": 85000.0, "Node Type": "Seq Scan"}}]'
+    )
+    mock_conn.execute.return_value = mock_res
+
+    with pytest.raises(QueryCostExceededError) as exc_info:
+        await check_query_cost(
+            mock_conn, 'postgresql', 'SELECT 1', max_cost=50000.0
+        )
+    assert exc_info.value.total_cost == 85000.0  # noqa: PLR2004
+    assert exc_info.value.max_cost == 50000.0  # noqa: PLR2004
+    assert '85000 > limite 50000' in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_check_query_cost_disabled_when_zero():
+    mock_conn = AsyncMock()
+    cost = await check_query_cost(
+        mock_conn, 'postgresql', 'SELECT 1', max_cost=0.0
+    )
+    assert cost == 0.0
+    mock_conn.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_check_query_cost_sqlite_compatible(sqlite_source):
+    """SQLite não tem custo de EXPLAIN comparável: o dry-run é ignorado."""
+    engine = create_readonly_engine(f'sqlite+aiosqlite:///{sqlite_source}')
+    async with engine.connect() as conn:
+        cost = await check_query_cost(
+            conn, 'sqlite', 'SELECT 1', max_cost=50000.0
+        )
+        assert cost == 0.0
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_execute_readonly_query_postgres_cost_exceeded():
+    mock_engine = MagicMock()
+    mock_engine.url.get_backend_name.return_value = 'postgresql'
+
+    mock_conn = AsyncMock()
+    mock_res = MagicMock()
+    mock_res.scalar.return_value = [{'Plan': {'Total Cost': 99000.0}}]
+    mock_conn.execute.return_value = mock_res
+
+    mock_tx = MagicMock()
+    mock_tx.__aenter__ = AsyncMock()
+    mock_tx.__aexit__ = AsyncMock(return_value=None)
+    mock_conn.begin = MagicMock(return_value=mock_tx)
+
+    mock_engine.connect.return_value.__aenter__ = AsyncMock(
+        return_value=mock_conn
+    )
+    mock_engine.connect.return_value.__aexit__ = AsyncMock(return_value=None)
+
+    with pytest.raises(QueryCostExceededError, match='99000 > limite 50000'):
+        await execute_readonly_query(
+            mock_engine,
+            'SELECT * FROM grande_tabela',
+            max_cost=50000.0,
+        )
