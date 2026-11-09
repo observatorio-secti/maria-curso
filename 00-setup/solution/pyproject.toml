@@ -1,0 +1,49 @@
+[project]
+name = "observatorio-maria"
+version = "0.1.0"
+description = "Maria - API do Observatório (trilha de estudo)"
+authors = [
+    {name = "gmcosta",email = "geu_costa@outlook.com"}
+]
+readme = "README.md"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "fastapi[standard] (>=0.115)"
+]
+
+[tool.poetry]
+packages = [{include = "observatorio_maria", from = "src"}]
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[dependency-groups]
+dev = [
+    "pytest (>=9.2.0,<10.0.0)",
+    "httpx (>=0.28.1,<0.29.0)",
+    "ruff (>=0.17.4,<0.18.0)",
+    "taskipy (>=1.14.1,<2.0.0)"
+]
+
+[tool.ruff]
+line-length = 79
+
+[tool.ruff.lint]
+preview = true
+select = ['I', 'F', 'E', 'W', 'PL', 'PT']
+
+[tool.ruff.format]
+preview = true
+quote-style = 'single'
+
+[tool.pytest.ini_options]
+pythonpath = "."
+addopts = '-p no:warnings'
+
+[tool.taskipy.tasks]
+lint = 'ruff check .'
+format = 'ruff check . --fix && ruff format .'
+run = 'fastapi dev src/observatorio_maria/app.py'
+pre_test = 'task lint'
+test = 'pytest -vv'
